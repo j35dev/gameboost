@@ -1,0 +1,16 @@
+Package {
+    name: "gameboost"
+    version: "0.2.0"
+    entry: "gameboost.main"
+    ffi: Ffi {
+        symbols: ["gameboost_set_window_icon"]
+        windows: Link {
+            c_sources: ["win_icon.c"]
+            libs: ["user32", "gdi32"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+    ]
+}

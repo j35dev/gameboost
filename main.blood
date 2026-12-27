@@ -1,0 +1,543 @@
+/// Frees CPU, RAM and GPU memory before a game by closing every app you have running.
+/// Kept: Windows, Steam and its games, drivers, security, VPN, OneDrive, and whatever started this.
+/// Apps with a window are asked to close and are never forced while that window is open.
+/// Background processes are force-stopped. It makes no network calls.
+/// Nothing is closed until the button in the window is pressed.
+namespace gameboost
+
+const TASKKILL: str = r"C:\Windows\System32\taskkill.exe"
+const NVIDIA_SMI: str = r"C:\Windows\System32\nvidia-smi.exe"
+const POWERSHELL: str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+const WSL: str = r"C:\Windows\System32\wsl.exe"
+const SECOND_NS: u64 = 1000000000
+
+/// Read-only. After the totals it prints one line per app process that may be closed:
+/// `OPEN pid name` has a window, `PART pid name` belongs to an app with one, `BACK pid name` has none.
+const SCAN: str = r"$ErrorActionPreference='SilentlyContinue'; $only=''; $o=Get-CimInstance Win32_OperatingSystem; 'FREE '+[int]($o.FreePhysicalMemory/1024); 'TOTAL '+[int]($o.TotalVisibleMemorySize/1024); 'CPU '+[int]((Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average); if(-not $only){ 'DOCKER '+@(Get-Process 'Docker Desktop').Count }; $keep='^(steam.*|gameoverlayui.*|gameboost|wardogs.*|easyanticheat.*|beservice.*|nvcontainer|nvidia.*|nvsphelper.*|igcc.*|lenovo.*|rtk.*|securityhealth.*|onedrive.*|tailscale.*|openvpn.*|windowsterminal|openconsole|docker.*|com\.docker.*|wsl.*|msrdc|vmmem.*)$'; $me=(Get-Process -Id $PID).SessionId; $all=@{}; Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId]=$_ }; $safe=@{}; $i=$PID; while($i -and $all[$i] -and -not $safe[$i]){ $safe[$i]=1; $i=[int]$all[$i].ParentProcessId }; $cand=@{}; foreach($q in $all.Values){ $e=$q.ExecutablePath; $n=$q.Name -replace '\.exe$',''; if($e -and $q.SessionId -eq $me -and $e -notlike ($env:SystemRoot+'\*') -and $e -notmatch '\\steamapps\\|\\Steam\\|\\Lenovo\\' -and $n -notmatch $keep -and -not $safe[[int]$q.ProcessId] -and (-not $only -or $e -like $only)){ $cand[[int]$q.ProcessId]=$n } }; $win=@{}; Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $cand[$_.Id] } | ForEach-Object { $win[$_.Id]=1 }; foreach($k in $cand.Keys){ $tag='BACK '; $i=$k; $seen=@{}; while($i -and $all[$i] -and -not $seen[$i]){ $seen[$i]=1; if($win[$i]){ $tag='PART ' }; $i=[int]$all[$i].ParentProcessId }; if($win[$k]){ $tag='OPEN ' }; $tag+$k+' '+($cand[$k] -replace '[^\w.\- ]','') }"
+
+pub struct App {
+    pub pid: u64
+    pub name: str
+}
+
+/// What one scan found.
+pub struct Scan {
+    pub free_mb: u64 = 0
+    pub total_mb: u64 = 0
+    pub cpu: u64 = 0
+    pub docker: u64 = 0
+    pub open: Vec<App>
+    pub parts: Vec<App>
+    pub back: Vec<App>
+}
+
+priv fn number_after(line: str, tag: str) -> Option<u64> {
+    if !line.starts_with(tag) { return .None }
+    let n = std.num.parse_u64(line[tag.len()..line.len()].trim()) catch { _ => { return .None } }
+    .Some(n)
+}
+
+priv fn app_after(line: str, tag: str) -> Option<App> {
+    if !line.starts_with(tag) { return .None }
+    let rest = line[tag.len()..line.len()]
+    let gap = rest.find(" ") catch { _ => { return .None } }
+    let pid = std.num.parse_u64(rest[0..gap]) catch { _ => { return .None } }
+    let name = rest[gap + 1..rest.len()].trim()
+    if pid <= 4 || name.is_empty() { return .None }
+    .Some(App { pid, name: name.clone() })
+}
+
+/// Reads scan output. Lines that are not exactly a known tag and a number are ignored.
+pub fn parse_scan(text: str) -> Scan {
+    let s = Scan { open: [], parts: [], back: [] }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if number_after(line, "FREE ") is .Some(n) { s.free_mb = n }
+        if number_after(line, "TOTAL ") is .Some(n) { s.total_mb = n }
+        if number_after(line, "CPU ") is .Some(n) { s.cpu = n }
+        if number_after(line, "DOCKER ") is .Some(n) { s.docker = n }
+        if app_after(line, "OPEN ") is .Some(a) { s.open.push(a) }
+        if app_after(line, "PART ") is .Some(a) { s.parts.push(a) }
+        if app_after(line, "BACK ") is .Some(a) { s.back.push(a) }
+    }
+    s
+}
+
+priv fn build(program: str, args: Vec<str>, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * SECOND_NS)
+    cmd
+}
+
+pub fn scan() -> Scan needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let out = std.sys.Process.run(build(POWERSHELL, ["-NoProfile", "-NonInteractive", "-Command", SCAN], 40))?
+    parse_scan(out.stdout)
+}
+
+/// GPU memory in MB.
+@derive(Copy)
+pub struct Gpu {
+    pub used: u64 = 0
+    pub total: u64 = 0
+}
+
+/// Reads `1195, 6144`. Anything else is an unknown GPU, shown as such.
+pub fn parse_gpu(text: str) -> Gpu {
+    let parts = text.trim().split(",")
+    if parts.len() != 2 { return Gpu {} }
+    let used = std.num.parse_u64(parts[0].trim()) catch { _ => { return Gpu {} } }
+    let total = std.num.parse_u64(parts[1].trim()) catch { _ => { return Gpu {} } }
+    Gpu { used, total }
+}
+
+priv fn gpu() -> Gpu needs { std.sys.Process } {
+    let cmd = build(NVIDIA_SMI, ["--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"], 15)
+    let out = std.sys.Process.run(cmd) catch { _ => { return Gpu {} } }
+    parse_gpu(out.stdout)
+}
+
+/// `node x15, java x2`, in first-seen order.
+pub fn summary(apps: Vec<App>) -> str {
+    let counts: Map<str, u64> = Map.new()
+    for a in apps {
+        let n = counts.lookup(a.name) ?? 0
+        counts.insert(a.name.clone(), n + 1)
+    }
+    let words: Vec<str> = []
+    for name in counts.keys_view() {
+        let n = counts.lookup(name) ?? 1
+        words.push(if n > 1 { "$name x$n" } else { name.clone() })
+    }
+    std.text.join(words, ", ")
+}
+
+/// One taskkill for all of `apps`. Without `force` it is the same as clicking X on each window.
+pub fn kill_args(apps: Vec<App>, force: bool) -> Vec<str> {
+    let args: Vec<str> = []
+    if force { args.push("/F") }
+    for a in apps {
+        args.push("/PID")
+        args.push("${a.pid}")
+    }
+    args
+}
+
+/// `11878` MB reads as `11.5`.
+pub fn gigabytes(mb: u64) -> str {
+    let tenths = mb * 10 / 1024
+    "${tenths / 10}.${tenths % 10}"
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Scanning, Ready, Freeing, Done, Failed }
+
+@derive(Copy, Eq)
+pub enum Request { None, Scan, Free, Quit }
+
+/// What the worker thread and the window share.
+pub struct Board {
+    pub request: Request = .Scan
+    pub phase: Phase = .Scanning
+    pub now: Scan
+    pub gpu: Gpu = Gpu {}
+    pub steps: Vec<str>
+    pub freed_mb: u64 = 0
+    pub icon: ui.ImageId
+}
+
+pub fn Board.new() -> Board {
+    Board { now: Scan { open: [], parts: [], back: [] }, steps: [], icon: ui.ImageId.none() }
+}
+
+priv fn note(board: std.sync.Mutex<Board>, line: str) {
+    board.with { mut b => b.steps.push(line.clone()) }
+}
+
+priv fn quitting(board: std.sync.Mutex<Board>) -> bool {
+    board.with { b => b.request == .Quit }
+}
+
+/// Waits in short slices so closing the window stops the run between steps.
+priv fn pause(board: std.sync.Mutex<Board>, seconds: u64) needs { std.sys.Clock } {
+    for _ in 0..seconds * 10 {
+        if quitting(board) { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Shows `name`, then runs `cmd`. A failure is shown and the next step still runs.
+priv fn step(board: std.sync.Mutex<Board>, name: str, cmd: std.sys.Command) needs { std.sys.Process } {
+    note(board, name)
+    let _ = std.sys.Process.run_status(cmd) catch { _ => { note(board, "could not finish that, moving on")
+        return } }
+}
+
+pub fn look(board: std.sync.Mutex<Board>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    board.with { mut b => {
+        b.phase = .Scanning
+        b.steps = []
+        b.freed_mb = 0
+    } }
+    let found = scan()?
+    let g = gpu()
+    board.with { mut b => {
+        b.now = found.clone()
+        b.gpu = g
+        b.phase = .Ready
+    } }
+}
+
+/// Closes everything found by a fresh scan, then measures again.
+pub fn free_up(board: std.sync.Mutex<Board>) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    board.with { mut b => {
+        b.phase = .Freeing
+        b.steps = []
+    } }
+    let s = scan()?
+    if quitting(board) { return }
+    if s.open.len() > 0 {
+        step(board, "asking ${s.open.len()} apps to close", build(TASKKILL, kill_args(s.open, false), 30))
+    }
+    if quitting(board) { return }
+    if s.docker > 0 {
+        step(board, "stopping docker, up to 90 seconds", build("docker", ["desktop", "stop"], 90))
+    }
+    note(board, "waiting for apps to save")
+    pause(board, 10)
+    if quitting(board) { return }
+    let mid = scan()?
+    // Only shut WSL down once Docker has stopped cleanly inside it.
+    if s.docker > 0 && mid.docker == 0 {
+        step(board, "shutting down wsl", build(WSL, ["--shutdown"], 30))
+    }
+    if quitting(board) { return }
+    if mid.back.len() > 0 {
+        step(board, "stopping ${mid.back.len()} background processes", build(TASKKILL, kill_args(mid.back, true), 60))
+    }
+    pause(board, 3)
+    let after = scan()?
+    let g = gpu()
+    let freed: u64 = if after.free_mb > s.free_mb { after.free_mb - s.free_mb } else { 0 }
+    board.with { mut b => {
+        b.now = after.clone()
+        b.gpu = g
+        b.freed_mb = freed
+        b.phase = .Done
+    } }
+}
+
+/// Serves the window's requests until it closes.
+priv fn work(board: std.sync.Mutex<Board>) needs { std.sys.Process, std.sys.Clock } {
+    while true {
+        let r = board.with { mut b => {
+            let r = b.request
+            if r != .Quit { b.request = .None }
+            r
+        } }
+        let ok = match r {
+            .Quit => { return }
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(60))
+                true
+            }
+            .Scan => { let done: Option<()> = try look(board)
+                done.is_some() }
+            .Free => { let done: Option<()> = try free_up(board)
+                done.is_some() }
+        }
+        if !ok { board.with { mut b => b.phase = .Failed } }
+    }
+}
+
+// ---- window ----
+
+@derive(Copy, Eq)
+pub enum Msg { Tick, Scan, Free, Close }
+
+const DISPLAY: u8 = ui.FACE_USER
+const BAR_W: f32 = 232.0
+
+// Colours from blood-lang.org.
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+priv fn red() -> ui.Color { rgb(0xdc1f3a) }
+priv fn ground() -> ui.Color { rgb(0x0a0a0a) }
+priv fn ink() -> ui.Color { rgb(0xf2f2f2) }
+priv fn dim() -> ui.Color { rgb(0x898989) }
+
+priv fn write(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color, size: f32, face: u8) {
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+    v.text(key, text, st)
+}
+
+priv fn tag(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { bg: .Some(red()), radius: 2.0, pad: ui.Insets.xy(7.0, 2.0) })
+    v.row(key, ui.Box { w: .Hug, style: st }) { mut v =>
+        write(mut v, "t", text, ground(), 12.0, ui.FACE_BOLD)
+    }
+}
+
+/// The drop from the Blood logo: a disc, and a tip that meets it at its tangents.
+priv fn drop(mut v: ui.View<Msg>) {
+    v.canvas("drop", ui.Size { w: 30.0, h: 42.0 }) { mut c, _t =>
+        let disc = ui.canvas.StrokeStyle { width: 13.3, ink: red() }
+        c.arc(ui.canvas.Pt.new(15.0, 27.0), 6.65, 0.0, 6.2832, disc)
+        c.tri_solid(ui.canvas.Pt.new(15.0, 1.0), ui.canvas.Pt.new(3.57, 20.2), ui.canvas.Pt.new(26.43, 20.2), red(), 0)
+    }
+}
+
+/// Decodes the packaged crest and uploads it. Missing artwork falls back to the Blood drop.
+extern service AppIcon {
+    fn apply(rgba: [u8], w: u64, h: u64) -> i32 = "gameboost_set_window_icon"
+}
+
+priv fn load_icon(mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost, AppIcon } {
+    let packed = std.enc.base64_decode_vec(ICON_B64, .Standard) catch { _ => { return ui.ImageId.none() } }
+    let rgba = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options.default()) catch { _ => { return ui.ImageId.none() } }
+    if rgba.len() != ICON_W * ICON_H * 4 { return ui.ImageId.none() }
+    let _ = AppIcon.apply(rgba.view_of(), ICON_W, ICON_H)
+    sh.upload_image(rgba.view_of(), ICON_W, ICON_H)
+}
+
+priv fn mark(b: Board, mut v: ui.View<Msg>) {
+    if b.icon.is_none() {
+        drop(mut v)
+    } else {
+        v.image("mark", ui.Size { w: 48.0, h: 67.0 }, b.icon)
+    }
+}
+
+pub fn share(used: u64, total: u64) -> f32 {
+    if total == 0 { return 0.0 }
+    std.num.min(used * 1000 / total, 1000).to_f32() / 1000.0
+}
+
+priv fn gauge(mut v: ui.View<Msg>, name: str, part: f32, value: str) {
+    v.row(name, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        let label = v.style(ui.Style { color: .Some(dim()), font: ui.Font.sized(13.0, ui.FACE_MONO) })
+        v.text_box("label", name, .Fixed(32.0), .Hug, label)
+        let width = v.spring("fill", part * BAR_W, ui.motion.SETTLE)
+        v.canvas("bar", ui.Size { w: BAR_W, h: 14.0 }) { mut c, _t =>
+            c.set_clip(ui.Rect.new(0.0, 0.0, BAR_W, 14.0))
+            for i in 0..42u64 {
+                let x = i.to_f32() * 6.0 - 8.0
+                c.line(ui.canvas.Pt.new(x, 14.0), ui.canvas.Pt.new(x + 10.0, 0.0), ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0x4b1a26) })
+            }
+            let a = ui.canvas.Pt.new(0.0, 0.0)
+            let b = ui.canvas.Pt.new(width, 0.0)
+            let d = ui.canvas.Pt.new(width, 14.0)
+            let e = ui.canvas.Pt.new(0.0, 14.0)
+            c.tri_solid(a, b, d, red(), 0)
+            c.tri_solid(a, d, e, red(), 0)
+        }
+        write(mut v, "value", value, ink(), 13.0, ui.FACE_MONO)
+    }
+}
+
+priv fn names(apps: Vec<App>) -> str {
+    if apps.len() == 0 { "none".clone() } else { summary(apps) }
+}
+
+priv fn details(b: Board, mut v: ui.View<Msg>) {
+    match b.phase {
+        .Scanning => write(mut v, "wait", "looking at what is running...", dim(), 14.0, ui.FACE_REGULAR)
+        .Failed => write(mut v, "bad", "windows would not answer. try scan again.", ink(), 14.0, ui.FACE_REGULAR)
+        .Ready => {
+            write(mut v, "a", "apps", dim(), 13.0, ui.FACE_MONO)
+            write(mut v, "an", names(b.now.open), ink(), 14.0, ui.FACE_REGULAR)
+            v.spacer("s1", .Fill, .Fixed(4.0))
+            write(mut v, "b", "background", dim(), 13.0, ui.FACE_MONO)
+            let rest = b.now.parts.clone()
+            for a in b.now.back { rest.push(a.clone()) }
+            write(mut v, "bn", names(rest), ink(), 14.0, ui.FACE_REGULAR)
+            if b.now.docker > 0 {
+                v.spacer("s2", .Fill, .Fixed(4.0))
+                write(mut v, "d", "docker and its containers", ink(), 14.0, ui.FACE_REGULAR)
+            }
+        }
+        _ => {
+            for i in 0..b.steps.len() {
+                v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                    write(mut v, "m", "→", red(), 14.0, ui.FACE_BOLD)
+                    write(mut v, "t", b.steps[i], ink(), 14.0, ui.FACE_REGULAR)
+                }
+            }
+            if b.phase == .Done && b.now.open.len() > 0 {
+                v.spacer("s3", .Fill, .Fixed(6.0))
+                write(mut v, "left", "still open: ${summary(b.now.open)}. check if they want you to save.", red(), 14.0, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+priv fn action(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, main: bool, msg: Msg) {
+    let base = ui.Style { radius: 3.0 }
+    let st = if main {
+        v.style(ui.Style { bg: .Some(red()), hover_bg: .Some(rgb(0xff4057)), pressed_bg: .Some(rgb(0xa8152b)), ..base })
+    } else {
+        v.style(ui.Style { bg: .Some(rgb(0x171313)), hover_bg: .Some(rgb(0x2a1a1e)), pressed_bg: .Some(rgb(0x4b1a26)), ..base })
+    }
+    v.row(key, ui.Box { w, h: .Fixed(46.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        write(mut v, "label", label, if main { ground() } else { ink() }, 15.0, ui.FACE_BOLD)
+    }
+}
+
+pub fn draw(b: Board, mut v: ui.View<Msg>) {
+    let root = v.style(ui.Style { bg: .Some(ground()), color: .Some(ink()), pad: ui.Insets.all(28.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 18.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            mark(b, mut v)
+            write(mut v, "name", "GAMEBOOST", red(), 42.0, DISPLAY)
+        }
+        write(mut v, "line", "closes everything except windows, steam, drivers, security and vpn.", dim(), 13.0, ui.FACE_REGULAR)
+        v.col("gauges", ui.Box { gap: 10.0 }) { mut v =>
+            let used: u64 = if b.now.total_mb > b.now.free_mb { b.now.total_mb - b.now.free_mb } else { 0 }
+            gauge(mut v, "ram", share(used, b.now.total_mb), "${gigabytes(used)} / ${gigabytes(b.now.total_mb)} GB")
+            gauge(mut v, "cpu", share(b.now.cpu, 100), "${b.now.cpu}%")
+            let g = if b.gpu.total > 0 { "${gigabytes(b.gpu.used)} / ${gigabytes(b.gpu.total)} GB" } else { "no reading" }
+            gauge(mut v, "gpu", share(b.gpu.used, b.gpu.total), g)
+        }
+        let title = match b.phase {
+            .Scanning => "SCANNING"
+            .Ready => "WILL CLOSE"
+            .Freeing => "FREEING"
+            .Done => "DONE"
+            .Failed => "STOPPED"
+        }
+        v.row("title", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            tag(mut v, "tag", title)
+            if b.phase == .Done { write(mut v, "freed", "${b.freed_mb} MB of ram freed", ink(), 14.0, ui.FACE_SEMIBOLD) }
+        }
+        let panel = v.style(ui.Style { bg: .Some(rgb(0x120f0f)), radius: 3.0, pad: ui.Insets.all(14.0), clip_children: true })
+        v.scroll("list", ui.Box { h: .Fill, gap: 4.0, style: panel }) { mut v => details(b, mut v) }
+        v.row("buttons", ui.Box { gap: 10.0 }) { mut v =>
+            match b.phase {
+                .Ready => {
+                    action(mut v, "free", "FREE EVERYTHING", .Fill, true, .Free)
+                    action(mut v, "scan", "rescan", .Fixed(96.0), false, .Scan)
+                }
+                .Done => {
+                    action(mut v, "close", "CLOSE", .Fill, true, .Close)
+                    action(mut v, "scan", "rescan", .Fixed(96.0), false, .Scan)
+                }
+                .Failed => action(mut v, "scan", "SCAN AGAIN", .Fill, true, .Scan)
+                .Scanning => write(mut v, "hint", "nothing closes until you press the button.", dim(), 13.0, ui.FACE_REGULAR)
+                .Freeing => write(mut v, "hint", "save your work if an app asks. close this window to stop.", dim(), 13.0, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost, AppIcon } {
+        let board = std.sync.Mutex.new(Board.new())
+        defer { let _ = std.sync.Mutex.into_inner(move board) }
+        let code: u8 = 0
+        scope {
+            let worker = fork { work(board) }
+            code = window(board)
+            board.with { mut b => b.request = .Quit }
+            worker.join_ok()
+        }
+        code
+    }
+}
+
+priv fn window(board: std.sync.Mutex<Board>) -> u8 needs { ui.WindowHost, AppIcon } {
+    let sh = ui.Window.open(470.0, 680.0, "GameBoost", .Dark, .Standard {})
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let _ = sh.font(DISPLAY, "Impact", 0)
+    let icon = load_icon(mut sh)
+    defer sh.release_image(icon)
+    board.with { mut b => b.icon = icon }
+    let scene = ui.Scene.new<Msg>(470.0, 680.0)
+    let state = board.with { b => b.clone() }
+    ui.dispatch_with(mut scene, mut state, .Tick, draw, { mut s, move m, move cmds => react(board, mut s, m, move cmds) })
+    sh.run_with(mut scene, mut state, 16, draw, { mut s, move m, move cmds => react(board, mut s, m, move cmds) })
+    0
+}
+
+/// Buttons only leave a request for the worker; the tick copies its progress back.
+priv fn react(board: std.sync.Mutex<Board>, mut s: Board, msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Tick => {
+            s = board.with { b => b.clone() }
+            cmds.after(std.time.millis(200), .Tick)
+        }
+        .Scan => board.with { mut b => b.request = .Scan }
+        .Free => board.with { mut b => { if b.phase == .Ready { b.request = .Free } } }
+        .Close => cmds.quit()
+    }
+    move cmds
+}
+
+test "reads a scan" {
+    let s = parse_scan("FREE 4096\r\nCPU 91\r\nDOCKER 1\r\nOPEN 1234 chrome\r\nPART 1300 chrome\r\nBACK 5678 Docker Helper\r\n")
+    assert s.free_mb == 4096
+    assert s.cpu == 91
+    assert s.docker == 1
+    assert s.open.len() == 1
+    assert s.parts.len() == 1
+    assert s.back[0].pid == 5678
+    assert s.back[0].name == "Docker Helper"
+}
+
+test "ignores junk and system process ids" {
+    let s = parse_scan("BACK 0 a\nBACK 4 System\nBACK 12x a\nBACK -1 a\nBACK 99\nBACK 99 \nBACKUP 99 a\nhello\n")
+    assert s.back.len() == 0
+}
+
+test "windows are asked and background is forced" {
+    let apps: Vec<App> = [App { pid: 10, name: "a" }, App { pid: 11, name: "a" }, App { pid: 12, name: "b" }]
+    assert summary(apps) == "a x2, b"
+    assert std.text.join(kill_args(apps, false), " ") == "/PID 10 /PID 11 /PID 12"
+    assert std.text.join(kill_args(apps, true), " ") == "/F /PID 10 /PID 11 /PID 12"
+}
+
+test "reads gpu memory and rejects junk" {
+    assert parse_gpu("1195, 6144\r\n").used == 1195
+    assert parse_gpu("1195, 6144").total == 6144
+    assert parse_gpu("[N/A], 6144").total == 0
+    assert parse_gpu("").total == 0
+}
+
+test "shares stay in range" {
+    assert share(0, 0) == 0.0
+    assert share(50, 100) == 0.5
+    assert share(300, 100) == 1.0
+    assert gigabytes(11878) == "11.5"
+}
+
+test "scanning closes nothing" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let board = std.sync.Mutex.new(Board.new())
+        defer { let _ = std.sync.Mutex.into_inner(move board) }
+        look(board)?
+        let b = board.with { b => b.clone() }
+        assert b.phase == .Ready
+        assert b.steps.len() == 0
+    }
+}
+
+test "free finishes" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let board = std.sync.Mutex.new(Board.new())
+        defer { let _ = std.sync.Mutex.into_inner(move board) }
+        free_up(board)?
+        assert board.with { b => b.phase == .Done }
+    }
+}
+
+test "closing the window stops the run" {
+    provide { std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let board = std.sync.Mutex.new(Board.new())
+        defer { let _ = std.sync.Mutex.into_inner(move board) }
+        board.with { mut b => b.request = .Quit }
+        free_up(board)?
+        let b = board.with { b => b.clone() }
+        assert b.phase == .Freeing
+        assert b.steps.len() == 0
+    }
+}
